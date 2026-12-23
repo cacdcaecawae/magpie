@@ -545,9 +545,10 @@ binds existing installation IDs to the selected account before compression.
 This applies to HTTP and WebSocket turns, including requests tried again on
 another account. [Direct relays and model lists](../../internal/gateway/codex_backend.go),
 [search](../../internal/gateway/codex_search.go) and [voice handshakes](../../internal/gateway/codex_voice.go)
-use the same rule when magpie recognizes the account. Direct requests can
-omit the workspace header. The signed-in workspace then contributes only
-to the installation ID, leaving authorization, cookies and turn state alone.
+use the same rule when magpie recognizes the account. A direct request must
+match the local sign-in, since another seat can share its workspace. If the
+workspace header is absent, the matching sign-in supplies it for the
+installation ID alone. Authorization, cookies and turn state stay unchanged.
 
 [CodexAccountInstallation](../../internal/provider/codex_installation.go)
 uses the agent, user and workspace for a stable UUID. It edits nonblank

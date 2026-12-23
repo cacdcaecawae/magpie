@@ -141,22 +141,25 @@ func TestCodexAccountInstallationDirect(t *testing.T) {
 	codexSignedIn(t)
 	heard := heardBackend(t, nil)
 	want := provider.CodexAccountInstallationID("codex\x00me@example.com\x00acct-1")
+	own := voiceSignIn(t)
 	for _, tc := range []struct {
-		name, account, id string
-		ws, off           bool
+		name, account, auth, id string
+		ws, off                 bool
 	}{
-		{"http", "acct-1", want, false, false},
-		{"socket", "acct-1", want, true, false},
-		{"implicit", "", want, false, false},
-		{"unknown", "different", "client", false, false},
-		{"disabled", "acct-1", "client", false, true},
+		{"http", "acct-1", own, want, false, false},
+		{"socket", "acct-1", own, want, true, false},
+		{"implicit", "", own, want, false, false},
+		{"unknown", "different", own, "client", false, false},
+		{"other-seat", "acct-1", "Bearer other-seat", "client", false, false},
+		{"other-implicit", "", "Bearer other-seat", "client", true, false},
+		{"disabled", "acct-1", own, "client", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.off {
 				t.Setenv("MAGPIE_CODEX_ACCOUNT_UUID", "0")
 			}
 			h := http.Header{}
-			h.Set("Authorization", "Bearer chatgpt-token")
+			h.Set("Authorization", tc.auth)
 			if tc.account != "" {
 				h.Set("chatgpt-account-id", tc.account)
 			}
@@ -165,6 +168,9 @@ func TestCodexAccountInstallationDirect(t *testing.T) {
 			body := `{"model":"gpt-5.5","stream":true,"store":false,"input":[` + userHi + `],"client_metadata":{"x-codex-installation-id":"client","x-codex-turn-metadata":{"installation_id":"client"}}}`
 			sendInstallationTurn(t, tc.ws, CodexPath+"/responses", h, body)
 			header, b := heard.last(t)
+			if header.Get("Authorization") != tc.auth {
+				t.Error("direct sign-in changed")
+			}
 			if header.Get("Chatgpt-Account-Id") != tc.account || header.Get("Content-Encoding") != "zstd" {
 				t.Fatalf("wrong account or encoding: %s %s", header.Get("Chatgpt-Account-Id"), header.Get("Content-Encoding"))
 			}
@@ -179,6 +185,19 @@ func TestCodexAccountInstallationDirect(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCodexAccountInstallationAmbiguousSignIn(t *testing.T) {
+	codexSignedIn(t)
+	for _, key := range []string{"Authorization", "Chatgpt-Account-Id"} {
+		h := http.Header{}
+		h.Set("Authorization", voiceSignIn(t))
+		h.Set("Chatgpt-Account-Id", "acct-1")
+		h.Add(key, "other")
+		if _, installation := codexRelayKeys(provider.CodexBase, h, h, nil); installation != "" {
+			t.Errorf("repeated %s identified a single installation", key)
+		}
 	}
 }
 
@@ -200,7 +219,7 @@ func TestCodexAccountInstallationModelList(t *testing.T) {
 	})
 	codexSignedIn(t)
 	req := httptest.NewRequest("GET", CodexPath+"/models?client_version=0.155.1", nil)
-	req.Header.Set("Authorization", "Bearer chatgpt-token")
+	req.Header.Set("Authorization", voiceSignIn(t))
 	req.Header.Set("Chatgpt-Account-Id", "acct-1")
 	req.Header.Set("X-Codex-Turn-Metadata", `{"installation_id":"client"}`)
 	rec := httptest.NewRecorder()

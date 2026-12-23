@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2291,22 +2292,30 @@ func codexRelayedAccount(base string, h http.Header, on *provider.Provider) (pro
 	return *p, true
 }
 
-// A direct request on Codex's own sign-in can omit its workspace header.
-// Use the local workspace for the installation only, keeping auth and
-// cookie scope as they were. Never borrow it for a different pool member.
+// A direct request can come from another Codex home, even on the same
+// workspace. Bind its installation only on the local sign-in itself.
+// Authorization, cookies and turn state keep their existing scopes.
 func codexRelayKeys(base string, in, signed http.Header, on *provider.Provider) (cookies, installation string) {
 	acct, ok := codexRelayedAccount(base, in, on)
 	if !ok {
 		return "", ""
 	}
 	cookies = codexTurnAccount(acct, signed)
-	if on == nil && signed.Get("Chatgpt-Account-Id") == "" {
-		if id := provider.CodexSignedInAccount(); id != "" {
-			return cookies, codexAccountKey(acct, id)
-		}
+	if on != nil {
+		return cookies, cookies
+	}
+	scheme, bearer, ok := strings.Cut(signed.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || len(signed.Values("Authorization")) != 1 || len(signed.Values("Chatgpt-Account-Id")) > 1 {
 		return cookies, ""
 	}
-	return cookies, cookies
+	token, id, err := codexSignInToken()
+	if err != nil || token == "" || id == "" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(bearer)), []byte(token)) != 1 {
+		return cookies, ""
+	}
+	if workspace := signed.Get("Chatgpt-Account-Id"); workspace != "" && workspace != id {
+		return cookies, ""
+	}
+	return cookies, codexAccountKey(acct, id)
 }
 
 // Model lists and voice handshakes also relay the client's Codex headers.

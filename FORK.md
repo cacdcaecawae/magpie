@@ -8,7 +8,7 @@
 
 - HTTP 与 WebSocket 的 Responses 请求在压缩前处理。429 或 529 切换到另一个账号，每次都按实际账号计算。可识别账号的搜索、模型列表和语音握手也处理已有安装编号。
 - 只修改非空的安装编号字符串。保留重复请求头、其余 JSON 字节和原始重试输入。`x-codex-turn-metadata` 支持对象和内含 JSON 的字符串。单独的 `client_metadata.installation_id` 缺少 Codex 专属标记时保持原样。
-- 无法归属的登录、上游 API key 和 Magpie 退出后的独立本机转发不在此范围内。设置 `MAGPIE_CODEX_ACCOUNT_UUID=0` 并重建容器可恢复原透传行为。
+- 单账号直转只处理与本机当前登录一致的请求。同一工作区其他席位的登录不会套用本机编号。无法归属的登录、上游 API key 和 Magpie 退出后的独立本机转发保持原样。设置 `MAGPIE_CODEX_ACCOUNT_UUID=0` 并重建容器可恢复原透传行为。
 
 ## 升级
 
