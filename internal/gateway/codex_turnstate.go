@@ -43,10 +43,14 @@ type codexTurnState struct {
 // account (agent and user) and the workspace it signs into, two seats of
 // one email being two accounts.
 func codexTurnAccount(p provider.Provider, signed http.Header) string {
+	return codexAccountKey(p, signed.Get("chatgpt-account-id"))
+}
+
+func codexAccountKey(p provider.Provider, workspace string) string {
 	if p.Account == nil || p.Account.Agent != "codex" {
 		return ""
 	}
-	return p.Account.UsageAgent() + "\x00" + strings.ToLower(p.Account.User) + "\x00" + signed.Get("chatgpt-account-id")
+	return p.Account.UsageAgent() + "\x00" + strings.ToLower(p.Account.User) + "\x00" + workspace
 }
 
 // codexTurnOf is the turn a Codex request is of, "" when it doesn't say.

@@ -538,6 +538,27 @@ item by item (`histVal`; #9083, where the sheet threw and never opened).
 `TestGroupHistory*`, `TestUnreadableGroupHistoryLeftAlone`,
 `TestRestoreGroupClearsWhatTheVersionLeftUnset`, `group-history.test.cjs`.
 
+## Codex installation IDs in the Phase fork
+
+After signing each Codex pool attempt, [forwardOnce](../../internal/gateway/gateway.go)
+binds existing installation IDs to the selected account before compression.
+This applies to HTTP and WebSocket turns, including requests tried again on
+another account. [Direct relays and model lists](../../internal/gateway/codex_backend.go),
+[search](../../internal/gateway/codex_search.go) and [voice handshakes](../../internal/gateway/codex_voice.go)
+use the same rule when magpie recognizes the account. A direct request must
+match the local sign-in, since another seat can share its workspace. If the
+workspace header is absent, the matching sign-in supplies it for the
+installation ID alone. Authorization, cookies and turn state stay unchanged.
+
+[CodexAccountInstallation](../../internal/provider/codex_installation.go)
+uses the agent, user and workspace for a stable UUID. It edits nonblank
+installation strings in Codex headers and `client_metadata`. Turn metadata
+can be an object or a JSON string. A bare `installation_id` without a Codex
+marker stays untouched. API keys, unknown accounts and the standalone
+relay after magpie quits keep their original values. Set
+`MAGPIE_CODEX_ACCOUNT_UUID=0` to disable this behavior. Verify it with
+`go test -tags nogui -run 'TestCodex(AccountInstallation|WebRunSearchesOnChatGPTAccount|VoiceJoinsTheCall)' ./internal/provider ./internal/gateway`.
+
 ## Codex titles, descriptions, summaries and predictions
 
 Codex's title and description requests are independent hidden turns. The

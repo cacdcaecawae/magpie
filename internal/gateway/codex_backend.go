@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1610,18 +1611,16 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				provider.CodexRoutingHint(req.Header, body)
 			}
 			// the cookies the account's replies set (codex_cookies.go)
-			cookieAcct := ""
-			if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
-				cookieAcct = codexTurnAccount(acct, req.Header)
-			}
+			cookieAcct, installationAcct := codexRelayKeys(base, r.Header, req.Header, on)
 			sendCodexCookies(req, cookieAcct)
 			// left to the transport, the reply comes back plain for the usage in it
 			req.Header.Del("Accept-Encoding")
 			// a turn to ChatGPT goes zstd-compressed again, as Codex sent it
 			// before magpie read it (ylorn on X); an API key's goes plain
-			sent = provider.CodexCompressed(req, body)
+			outBody := provider.CodexAccountInstallation(req, body, installationAcct)
+			sent = provider.CodexCompressed(req, outBody)
 			// counted for the request's ledger row, as forwardOnce's are (#4456)
-			sentUp(r.Context(), sent, len(body))
+			sentUp(r.Context(), sent, len(outBody))
 			res, err = s.client.Do(req)
 			res = gotDown(r.Context(), res)
 			if err == nil {
@@ -2293,6 +2292,41 @@ func codexRelayedAccount(base string, h http.Header, on *provider.Provider) (pro
 	return *p, true
 }
 
+// A direct request can come from another Codex home, even on the same
+// workspace. Bind its installation only on the local sign-in itself.
+// Authorization, cookies and turn state keep their existing scopes.
+func codexRelayKeys(base string, in, signed http.Header, on *provider.Provider) (cookies, installation string) {
+	acct, ok := codexRelayedAccount(base, in, on)
+	if !ok {
+		return "", ""
+	}
+	cookies = codexTurnAccount(acct, signed)
+	if on != nil {
+		return cookies, cookies
+	}
+	scheme, bearer, ok := strings.Cut(signed.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || len(signed.Values("Authorization")) != 1 || len(signed.Values("Chatgpt-Account-Id")) > 1 {
+		return cookies, ""
+	}
+	token, id, err := codexSignInToken()
+	if err != nil || token == "" || id == "" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(bearer)), []byte(token)) != 1 {
+		return cookies, ""
+	}
+	if workspace := signed.Get("Chatgpt-Account-Id"); workspace != "" && workspace != id {
+		return cookies, ""
+	}
+	return cookies, codexAccountKey(acct, id)
+}
+
+// Model lists and voice handshakes also relay the client's Codex headers.
+func codexInstallationHeaders(h http.Header) {
+	if len(h.Values(provider.CodexInstallationHeader)) == 0 && len(h.Values(provider.CodexTurnMetadataHeader)) == 0 {
+		return
+	}
+	_, acct := codexRelayKeys(provider.CodexBase, h, h, nil)
+	provider.CodexAccountInstallation(&http.Request{Header: h}, nil, acct)
+}
+
 // unreadableItem is the item a refusal names: sealed content OpenAI
 // can't verify, or an id it doesn't have ("Item with id 'rs_…' not
 // found"), which a relay in front of one answers in words of its own
@@ -2886,6 +2920,7 @@ func (s *Server) askCodexList(rctx context.Context, h http.Header, query string,
 	}
 	copyHeaders(req.Header, h)
 	orcaAsTUI(req.Header)
+	codexInstallationHeaders(req.Header)
 	// the whole list, shared by every caller, whatever one of them had
 	for _, k := range []string{"Accept-Encoding", "If-None-Match", "If-Modified-Since"} {
 		req.Header.Del(k)

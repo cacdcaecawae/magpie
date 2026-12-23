@@ -236,7 +236,8 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			who = "OpenAI (" + on.AccountShown(on.Account.User) + "): "
 		}
 		ctx := on.Via(r.Context())
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(body, model)))
+		outBody := withModel(body, model)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(outBody))
 		if err != nil {
 			errs = append(errs, who+err.Error())
 			continue
@@ -266,6 +267,7 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			errs = append(errs, who+why)
 			continue
 		}
+		provider.CodexAccountInstallation(req, outBody, codexTurnAccount(on, req.Header))
 		res, err := s.client.Do(req)
 		if err != nil {
 			if r.Context().Err() != nil {
