@@ -9400,6 +9400,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		sent = dsent
 	}
 	if p.Account != nil && p.Account.Agent == "codex" {
+		body = provider.CodexAccountInstallation(req, body, turnAcct)
 		// a turn goes zstd-compressed, as Codex's own client sends it;
 		// sent plain, ChatGPT answered a 1.1 MB one 503 (ylorn on X)
 		sent = provider.CodexCompressed(req, body)

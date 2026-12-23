@@ -1619,9 +1619,13 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			req.Header.Del("Accept-Encoding")
 			// a turn to ChatGPT goes zstd-compressed again, as Codex sent it
 			// before magpie read it (ylorn on X); an API key's goes plain
-			sent = provider.CodexCompressed(req, body)
+			outBody := body
+			if cookieAcct != "" {
+				outBody = provider.CodexAccountInstallation(req, body, cookieAcct)
+			}
+			sent = provider.CodexCompressed(req, outBody)
 			// counted for the request's ledger row, as forwardOnce's are (#4456)
-			sentUp(r.Context(), sent, len(body))
+			sentUp(r.Context(), sent, len(outBody))
 			res, err = s.client.Do(req)
 			res = gotDown(r.Context(), res)
 			if err == nil {
