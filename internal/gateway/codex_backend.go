@@ -1610,19 +1610,13 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				provider.CodexRoutingHint(req.Header, body)
 			}
 			// the cookies the account's replies set (codex_cookies.go)
-			cookieAcct := ""
-			if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
-				cookieAcct = codexTurnAccount(acct, req.Header)
-			}
+			cookieAcct, installationAcct := codexRelayKeys(base, r.Header, req.Header, on)
 			sendCodexCookies(req, cookieAcct)
 			// left to the transport, the reply comes back plain for the usage in it
 			req.Header.Del("Accept-Encoding")
 			// a turn to ChatGPT goes zstd-compressed again, as Codex sent it
 			// before magpie read it (ylorn on X); an API key's goes plain
-			outBody := body
-			if cookieAcct != "" {
-				outBody = provider.CodexAccountInstallation(req, body, cookieAcct)
-			}
+			outBody := provider.CodexAccountInstallation(req, body, installationAcct)
 			sent = provider.CodexCompressed(req, outBody)
 			// counted for the request's ledger row, as forwardOnce's are (#4456)
 			sentUp(r.Context(), sent, len(outBody))
@@ -2297,6 +2291,33 @@ func codexRelayedAccount(base string, h http.Header, on *provider.Provider) (pro
 	return *p, true
 }
 
+// A direct request on Codex's own sign-in can omit its workspace header.
+// Use the local workspace for the installation only, keeping auth and
+// cookie scope as they were. Never borrow it for a different pool member.
+func codexRelayKeys(base string, in, signed http.Header, on *provider.Provider) (cookies, installation string) {
+	acct, ok := codexRelayedAccount(base, in, on)
+	if !ok {
+		return "", ""
+	}
+	cookies = codexTurnAccount(acct, signed)
+	if on == nil && signed.Get("Chatgpt-Account-Id") == "" {
+		if id := provider.CodexSignedInAccount(); id != "" {
+			return cookies, codexAccountKey(acct, id)
+		}
+		return cookies, ""
+	}
+	return cookies, cookies
+}
+
+// Model lists and voice handshakes also relay the client's Codex headers.
+func codexInstallationHeaders(h http.Header) {
+	if len(h.Values(provider.CodexInstallationHeader)) == 0 && len(h.Values(provider.CodexTurnMetadataHeader)) == 0 {
+		return
+	}
+	_, acct := codexRelayKeys(provider.CodexBase, h, h, nil)
+	provider.CodexAccountInstallation(&http.Request{Header: h}, nil, acct)
+}
+
 // unreadableItem is the item a refusal names: sealed content OpenAI
 // can't verify, or an id it doesn't have ("Item with id 'rs_…' not
 // found"), which a relay in front of one answers in words of its own
@@ -2890,6 +2911,7 @@ func (s *Server) askCodexList(rctx context.Context, h http.Header, query string,
 	}
 	copyHeaders(req.Header, h)
 	orcaAsTUI(req.Header)
+	codexInstallationHeaders(req.Header)
 	// the whole list, shared by every caller, whatever one of them had
 	for _, k := range []string{"Accept-Encoding", "If-None-Match", "If-Modified-Since"} {
 		req.Header.Del(k)

@@ -1,16 +1,18 @@
 package provider
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
-	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
+
+	"github.com/yetone/magpie/internal/jsonread"
 )
 
 const (
@@ -21,18 +23,7 @@ const (
 	codexInstallationEnv    = "MAGPIE_CODEX_ACCOUNT_UUID"
 )
 
-// codexAccountInstallationOff leaves installation UUIDs untouched in tests that
-// assert exact byte-for-byte upstream passthrough of fixture turn metadata.
-var codexAccountInstallationOff atomic.Bool
-
-// CodexAccountInstallationForTests sets whether outbound Codex pool turns
-// replace installation UUIDs per upstream account, returning a restore func.
-func CodexAccountInstallationForTests(on bool) (restore func()) {
-	was := codexAccountInstallationOff.Swap(!on)
-	return func() { codexAccountInstallationOff.Store(was) }
-}
-
-// CodexAccountInstallationID returns a deterministic RFC 4122 UUIDv4 bound to
+// CodexAccountInstallationID returns a stable UUID with v4 version and variant bits for
 // one Codex upstream account key (such as "codex\x00user\x00account-id").
 func CodexAccountInstallationID(accountKey string) string {
 	accountKey = strings.TrimSpace(accountKey)
@@ -52,9 +43,6 @@ func CodexAccountInstallationID(accountKey string) string {
 }
 
 func codexAccountUUIDDisabled() bool {
-	if codexAccountInstallationOff.Load() {
-		return true
-	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(codexInstallationEnv))) {
 	case "0", "false", "off", "no":
 		return true
@@ -62,138 +50,190 @@ func codexAccountUUIDDisabled() bool {
 	return false
 }
 
-// CodexAccountInstallation rewrites Codex's per-device installation UUID in
-// req headers and body client_metadata to one stable UUID bound to accountKey.
-// Requests that do not already carry a non-empty installation UUID are left
-// untouched so non-Codex agents never receive synthetic Codex metadata.
+// CodexAccountInstallation binds existing installation IDs to the account that
+// signed this attempt. The original body and header slices belong to all retries.
 func CodexAccountInstallation(req *http.Request, body []byte, accountKey string) []byte {
-	if req == nil || codexAccountUUIDDisabled() {
+	if req == nil || accountKey == "" || codexAccountUUIDDisabled() {
 		return body
 	}
 	fixed := CodexAccountInstallationID(accountKey)
 	if fixed == "" {
 		return body
 	}
-	if v := strings.TrimSpace(req.Header.Get(CodexInstallationHeader)); v != "" && v != fixed {
-		req.Header.Set(CodexInstallationHeader, fixed)
-	}
-	if meta := req.Header.Get(CodexTurnMetadataHeader); meta != "" {
-		if updated, ok := rewriteTurnInstallationID(meta, fixed); ok {
-			req.Header.Set(CodexTurnMetadataHeader, updated)
+	codex := req.Header.Get("X-Codex-Window-Id") != ""
+	for key, values := range req.Header {
+		turn := strings.EqualFold(key, CodexTurnMetadataHeader)
+		if !turn && !strings.EqualFold(key, CodexInstallationHeader) {
+			continue
+		}
+		var out []string
+		for i, v := range values {
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			codex = true
+			next := fixed
+			if turn {
+				edits := turnInstallations(v, fixed)
+				if len(edits) == 0 {
+					continue
+				}
+				next = string(edits.replace([]byte(v), fixed))
+			}
+			if v != next {
+				if out == nil {
+					out = slices.Clone(values)
+				}
+				out[i] = next
+			}
+		}
+		if out != nil {
+			req.Header[key] = out
 		}
 	}
-	updated, ok := rewriteBodyInstallationID(body, fixed)
-	if !ok {
+
+	// Walk top-level members once. A map or a path lookup would leave one of
+	// two client_metadata members unchanged. Never decode the conversation.
+	r := jsonread.Reader{B: body}
+	r.Space()
+	if r.Peek() != '{' {
 		return body
 	}
-	SetBody(req, updated)
-	return updated
-}
-
-func rewriteBodyInstallationID(body []byte, fixed string) ([]byte, bool) {
-	trimmed := bytes.TrimLeft(body, " \t\r\n")
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return body, false
-	}
-	cm := gjson.GetBytes(body, "client_metadata")
-	if !cm.IsObject() || cm.Index <= 0 || cm.Index+len(cm.Raw) > len(body) {
-		return body, false
-	}
-	nextCM, ok := rewriteJSONObjectStrings(cm.Raw, func(k, v string) (string, bool) {
-		switch strings.ToLower(k) {
-		case "x-codex-installation-id", "installation_id":
-			if strings.TrimSpace(v) == "" || v == fixed {
-				return v, false
-			}
-			return fixed, true
-		case "x-codex-turn-metadata":
-			if v == "" {
-				return v, false
-			}
-			return rewriteTurnInstallationID(v, fixed)
-		default:
-			return v, false
+	var edits installationSpans
+	ok := r.Object(func(name []byte) bool {
+		start := r.I
+		if !r.Skip() {
+			return false
 		}
-	})
-	if !ok {
-		return body, false
-	}
-	out := make([]byte, 0, len(body)-len(cm.Raw)+len(nextCM))
-	out = append(out, body[:cm.Index]...)
-	out = append(out, nextCM...)
-	out = append(out, body[cm.Index+len(cm.Raw):]...)
-	return out, true
-}
-
-func rewriteTurnInstallationID(meta, fixed string) (string, bool) {
-	if !strings.Contains(strings.ToLower(meta), "installation") {
-		return meta, false
-	}
-	return rewriteJSONObjectStrings(meta, func(k, v string) (string, bool) {
-		lower := strings.ToLower(k)
-		if lower != "installation_id" && lower != "x-codex-installation-id" {
-			return v, false
+		if body[start] == '{' && jsonread.Text(name) == "client_metadata" {
+			codex = edits.metadata(gjson.ParseBytes(body[start:r.I]), start, fixed) || codex
 		}
-		if strings.TrimSpace(v) == "" || v == fixed {
-			return v, false
-		}
-		return fixed, true
-	})
-}
-
-func rewriteJSONObjectStrings(raw string, rewrite func(key, val string) (string, bool)) (string, bool) {
-	if !gjson.Valid(raw) {
-		return raw, false
-	}
-	res := gjson.Parse(raw)
-	if !res.IsObject() {
-		return raw, false
-	}
-	type span struct {
-		start int
-		end   int
-		raw   string
-	}
-	var edits []span
-	res.ForEach(func(k, v gjson.Result) bool {
-		if v.Type != gjson.String || v.Index <= 0 {
-			return true
-		}
-		next, ok := rewrite(k.Str, v.Str)
-		if !ok || next == v.Str {
-			return true
-		}
-		quoted, err := marshalPlainJSON(next)
-		if err != nil {
-			return true
-		}
-		edits = append(edits, span{start: v.Index, end: v.Index + len(v.Raw), raw: string(quoted)})
 		return true
 	})
-	if len(edits) == 0 {
-		return raw, false
-	}
-	var b strings.Builder
-	b.Grow(len(raw) + 64)
-	pos := 0
-	for _, e := range edits {
-		if e.start < pos || e.end > len(raw) {
-			return raw, false
+	r.Space()
+	if !ok {
+		// jsonread stops at MaxDepth. A deeper but valid input can still
+		// have client_metadata after the conversation.
+		if !json.Valid(body) {
+			return body
 		}
-		b.WriteString(raw[pos:e.start])
-		b.WriteString(e.raw)
-		pos = e.end
+		edits = nil
+		gjson.ParseBytes(body).ForEach(func(k, v gjson.Result) bool {
+			if k.Str == "client_metadata" && v.IsObject() {
+				codex = edits.metadata(v, 0, fixed) || codex
+			}
+			return true
+		})
+	} else if r.I != len(body) {
+		return body
 	}
-	b.WriteString(raw[pos:])
-	return b.String(), true
+	// A bare installation_id can be an unrelated client's business field.
+	if !codex || len(edits) == 0 {
+		return body
+	}
+	body = edits.replace(body, fixed)
+	req.Header.Del("Content-Length")
+	SetBody(req, body)
+	return body
 }
 
-func marshalPlainJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
+// installationSpans holds the contents of the string values, excluding the
+// quotes. The spans are in wire order, even for repeated keys.
+type installationSpan struct{ start, end int }
+type installationSpans []installationSpan
+
+func (s installationSpans) replace(raw []byte, fixed string) []byte {
+	size := len(raw)
+	for _, span := range s {
+		size += len(fixed) - (span.end - span.start)
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+	out := make([]byte, 0, size)
+	pos := 0
+	for _, span := range s {
+		out = append(out, raw[pos:span.start]...)
+		out = append(out, fixed...)
+		pos = span.end
+	}
+	return append(out, raw[pos:]...)
+}
+
+func (s *installationSpans) add(v gjson.Result, base int, fixed string) {
+	if v.Type == gjson.String && strings.TrimSpace(v.Str) != "" && v.Str != fixed {
+		*s = append(*s, installationSpan{base + v.Index + 1, base + v.Index + len(v.Raw) - 1})
+	}
+}
+
+func (s *installationSpans) metadata(meta gjson.Result, base int, fixed string) bool {
+	var codex bool
+	meta.ForEach(func(k, v gjson.Result) bool {
+		switch strings.ToLower(k.Str) {
+		case "x-codex-window-id":
+			codex = true
+		case "x-codex-installation-id":
+			codex = true
+			fallthrough
+		case "installation_id":
+			s.add(v, base, fixed)
+		case "x-codex-turn-metadata":
+			codex = true
+			if v.IsObject() {
+				s.turn(v, base, fixed)
+			} else if v.Type == gjson.String {
+				*s = append(*s, quotedInstallations(v, base, fixed)...)
+			}
+		}
+		return true
+	})
+	return codex
+}
+
+func (s *installationSpans) turn(obj gjson.Result, base int, fixed string) {
+	obj.ForEach(func(k, v gjson.Result) bool {
+		switch strings.ToLower(k.Str) {
+		case "installation_id", "x-codex-installation-id":
+			s.add(v, base, fixed)
+		}
+		return true
+	})
+}
+
+func turnInstallations(text, fixed string) installationSpans {
+	var fields installationSpans
+	if obj := gjson.Parse(text); obj.IsObject() && json.Valid([]byte(text)) {
+		fields.turn(obj, 0, fixed)
+	}
+	return fields
+}
+
+// quotedInstallations maps offsets in decoded turn JSON back to the quoted
+// string. Re-encoding it would change unrelated escapes such as \u003c or \/.
+func quotedInstallations(v gjson.Result, base int, fixed string) installationSpans {
+	// Decode lone surrogates as encoding/json does. Treating the following
+	// \uXXXX as part of a pair would shift every later offset.
+	text := jsonread.Text([]byte(v.Raw[1 : len(v.Raw)-1]))
+	s := turnInstallations(text, fixed)
+	decoded, raw := 0, 1
+	offset := func(end int) int {
+		for decoded < end {
+			_, n := utf8.DecodeRuneInString(text[decoded:])
+			if v.Raw[raw] != '\\' {
+				_, width := utf8.DecodeRuneInString(v.Raw[raw:])
+				raw += width
+			} else if v.Raw[raw+1] != 'u' {
+				raw += 2
+			} else {
+				raw += 6
+				if n == 4 { // UTF-16 surrogate pair
+					raw += 6
+				}
+			}
+			decoded += n
+		}
+		return base + v.Index + raw
+	}
+	for i := range s {
+		s[i].start = offset(s[i].start)
+		s[i].end = offset(s[i].end)
+	}
+	return s
 }

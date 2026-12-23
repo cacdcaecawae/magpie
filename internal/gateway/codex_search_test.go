@@ -28,6 +28,7 @@ func codexSearchPost(h http.Handler, path, body string) *httptest.ResponseRecord
 	r.Header.Set("Authorization", "Bearer magpie")
 	r.Header.Set("x-openai-actor-authorization", "magpie")
 	r.Header.Set("x-codex-turn-metadata", `{"turn_id":"t1"}`)
+	r.Header.Set("x-codex-installation-id", "client")
 	r.Header.Set("originator", "codex_exec")
 	r.Header.Set("User-Agent", "codex_exec/0.162.1 (Linux 6.8; x86_64)")
 	w := httptest.NewRecorder()
@@ -57,6 +58,7 @@ func readSearchReply(t *testing.T, w *httptest.ResponseRecorder) searchReply {
 // of the request as it came; an account out of its allowance passes it
 // to the next, and the backend's answer goes back as it is.
 func TestCodexWebRunSearchesOnChatGPTAccount(t *testing.T) {
+	t.Setenv("MAGPIE_CODEX_ACCOUNT_UUID", "")
 	codexSignedIn(t, "spare@example.com")
 	var mu sync.Mutex
 	var paths, tried []string
@@ -90,7 +92,8 @@ func TestCodexWebRunSearchesOnChatGPTAccount(t *testing.T) {
 		mu.Lock()
 		paths, tried, heads, bodies = nil, nil, nil, nil
 		mu.Unlock()
-		got := readSearchReply(t, codexSearchPost(h, path, codexSearchBody("codex/gpt-5.5")))
+		body := `{"client_metadata":{"x-codex-installation-id":"client"},` + codexSearchBody("codex/gpt-5.5")[1:]
+		got := readSearchReply(t, codexSearchPost(h, path, body))
 		if got.Output != "OpenAI news from acct-2" || got.EncryptedOutput == nil || *got.EncryptedOutput != "ciphertext" || len(got.Results) != 1 {
 			t.Fatalf("%s: answered %+v", path, got)
 		}
@@ -108,6 +111,11 @@ func TestCodexWebRunSearchesOnChatGPTAccount(t *testing.T) {
 				t.Fatalf("%s: headers %v", path, hd)
 			}
 			q := bodies[i]
+			want := provider.CodexAccountInstallationID([]string{"codex\x00me@example.com\x00acct-1", "codex\x00spare@example.com\x00acct-2"}[i])
+			meta, _ := q["client_metadata"].(map[string]any)
+			if hd.Get("X-Codex-Installation-Id") != want || meta["x-codex-installation-id"] != want {
+				t.Errorf("%s: search installation on %s not bound to its account", path, tried[i])
+			}
 			cmds, _ := q["commands"].(map[string]any)
 			if q["model"] != "gpt-5.5" || q["id"] != "search-session" || cmds["open"] == nil || q["settings"] == nil || q["max_output_tokens"] != float64(2500) {
 				t.Fatalf("%s: body %v", path, q)

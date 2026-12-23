@@ -44,8 +44,68 @@ func TestCodexAccountInstallationID(t *testing.T) {
 	}
 }
 
+func TestCodexAccountInstallationSplices(t *testing.T) {
+	t.Setenv(codexInstallationEnv, "")
+	const acct = "codex\x00me@example.com\x00acct-1"
+	const old = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	fixed := CodexAccountInstallationID(acct)
+	for _, tc := range []struct{ name, body string }{
+		{"object", `{"input":"<environment_context>","client_metadata":{"x-codex-turn-metadata":{"installation_id" : "~","more":{"installation_id":"keep"}},"installation_id":"~"}}`},
+		{"encoded", `{"client_metadata":{"x-codex-turn-metadata":"  { \"x\":\"\u003c\uD83D\uDE80\/\u0026\", \"installa\\u0074ion_id\":\u0022~\u0022, \"other\":\"<ok>\" } "}}`},
+		{"repeated", `{"client_metadata":{"x-codex-turn-metadata":"{\"installation_id\":\"~\",\"installation_id\":\"~\"}"}}`},
+		{"surrogate", `{"client_metadata":{"x-codex-turn-metadata":"{\"memo\":\"\ud800\u0041\",\"installation_id\":\"~\"}"}}`},
+		{"deep", `{"input":` + strings.Repeat("[", 1010) + "0" + strings.Repeat("]", 1010) + `,"client_metadata":{"x-codex-installation-id":"~"}}`},
+		{"projected", `{"client_metadata":{"installation_id":"~"},"client_metadata":{"x-codex-installation-id":"~"}}`},
+		{"duplicates", ` {"client_metadata":{"x-codex-installation-id":"~"},"input":"<x>","client_\u006detadata":{"x-codex-installation-id":"~","turn_id":"untouched"}} `},
+		{"unrelated", `{"client_metadata":{"installation_id":"inventory-33","source":"business"}}`},
+		{"unrelated-uuid", `{"client_metadata":{"installation_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}}`},
+		{"malformed", `{"client_metadata":{"x-codex-turn-metadata":"{\"installation_id\":\"keep\""}}`},
+		{"whitespace", `{"client_metadata":{"x-codex-installation-id":" ","x-codex-turn-metadata":{"installation_id":""}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := strings.ReplaceAll(tc.body, "~", old)
+			want := strings.ReplaceAll(tc.body, "~", fixed)
+			if !gjson.Valid(in) {
+				t.Fatal("invalid fixture")
+			}
+			req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(in))
+			b := []byte(in)
+			out := CodexAccountInstallation(req, b, acct)
+			if string(out) != want || string(b) != in {
+				t.Fatalf("got %s, want %s, input %s", out, want, b)
+			}
+			if again := CodexAccountInstallation(req, out, acct); !bytes.Equal(again, out) {
+				t.Fatal("a second rewrite changed the same account's turn")
+			}
+		})
+	}
+}
+
+func TestCodexAccountInstallationKeepsRepeatedHeaders(t *testing.T) {
+	t.Setenv(codexInstallationEnv, "")
+	const acct = "codex\x00me@example.com\x00acct-1"
+	fixed := CodexAccountInstallationID(acct)
+	req := httptest.NewRequest("POST", "/v1/responses", nil)
+	// copyHeaders shares value slices with the incoming request across retries.
+	ids := []string{"", "old", "other"}
+	turns := []string{`{"turn_id":"one"}`, `{"installation_id":"old"}`, `{"installa\u0074ion_id":"other"}`}
+	req.Header[CodexInstallationHeader] = ids
+	req.Header[CodexTurnMetadataHeader] = turns
+	CodexAccountInstallation(req, nil, acct)
+	if got := strings.Join(req.Header.Values(CodexInstallationHeader), ","); got != ","+fixed+","+fixed {
+		t.Errorf("installation headers = %q", got)
+	}
+	meta := req.Header.Values(CodexTurnMetadataHeader)
+	if len(meta) != 3 || meta[0] != turns[0] || gjson.Get(meta[1], "installation_id").Str != fixed || gjson.Get(meta[2], "installation_id").Str != fixed {
+		t.Errorf("turn headers = %q", meta)
+	}
+	if ids[1] != "old" || turns[1] != `{"installation_id":"old"}` {
+		t.Error("rewrote the inbound request")
+	}
+}
+
 func TestCodexAccountInstallationRewritesAndPreservesBytes(t *testing.T) {
-	t.Cleanup(CodexAccountInstallationForTests(true))
+	t.Setenv(codexInstallationEnv, "")
 	acctKey := "codex\x00alice@example.com\x00acct-1"
 	want := CodexAccountInstallationID(acctKey)
 

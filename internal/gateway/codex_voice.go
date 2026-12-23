@@ -198,6 +198,7 @@ func (s *Server) codexVoice(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	call.Provider, _ = codexServed(provider.CodexBase, h, nil)
+	codexInstallationHeaders(h)
 
 	mask, err := realtimeMaskFor(r, codexRouteUnmasked(nil))
 	if err != nil {

@@ -191,6 +191,7 @@ func voiceUntold(t *testing.T, s *Server, logs *syncLog, said ...string) {
 // way to the sign-in that made the call, on the path of each protocol,
 // with Codex's own headers and query, and frames go both ways as they are.
 func TestCodexVoiceJoinsTheCall(t *testing.T) {
+	t.Setenv("MAGPIE_CODEX_ACCOUNT_UUID", "")
 	for _, tc := range []struct{ name, path, up, query string }{
 		{"V3", "/v1/live/" + voiceTestCall, "/v1/live/" + voiceTestCall, ""},
 		{"V1", "/v1/realtime?intent=quicksilver&call_id=" + voiceTestCall, "/v1/realtime", "call_id=" + voiceTestCall + "&intent=quicksilver"},
@@ -199,7 +200,9 @@ func TestCodexVoiceJoinsTheCall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			u, s, ts := voiceServe(t)
 			logs := keepLog(t)
-			c, resp, err := rtDial(t, ts, tc.path, voiceHeaders("Bearer "+Token))
+			h := voiceHeaders("Bearer " + Token)
+			h.Set("X-Codex-Installation-Id", "client")
+			c, resp, err := rtDial(t, ts, tc.path, h)
 			if err != nil {
 				t.Fatalf("%v %v", err, resp)
 			}
@@ -208,7 +211,8 @@ func TestCodexVoiceJoinsTheCall(t *testing.T) {
 				t.Errorf("asked %s, want %s?%s", got.URL, tc.up, tc.query)
 			}
 			for k, want := range map[string]string{
-				"Authorization": voiceSignIn(t), "Chatgpt-Account-Id": "acct-1", "Openai-Alpha": "quicksilver=v2",
+				"X-Codex-Installation-Id": provider.CodexAccountInstallationID("codex\x00me@example.com\x00acct-1"),
+				"Authorization":           voiceSignIn(t), "Chatgpt-Account-Id": "acct-1", "Openai-Alpha": "quicksilver=v2",
 				"X-Session-Id": "thread-1", "Voice-Session-Id": "voice-1", "Originator": "Codex Desktop",
 				"User-Agent": voiceHeaders("").Get("User-Agent"), "X-Openai-Actor-Authorization": "",
 			} {

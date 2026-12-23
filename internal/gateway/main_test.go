@@ -104,9 +104,6 @@ func isolatedTests(m *testing.M) (int, error) {
 	// The fakes of ChatGPT's backend read turns plain; codex_zstd_test's
 	// send them zstd, as the real one is sent.
 	provider.CodexZstdForTests(false)
-	// Existing upstream fixture tests expect client installation UUIDs verbatim;
-	// codex_installation_test's enable per-account rewriting as in production.
-	provider.CodexAccountInstallationForTests(false)
 	// So do the fakes of OpenCode's gateway; opencode_gzip_test's get
 	// bodies gzipped, as OpenCode 2.4.3 and later send them.
 	provider.OpenCodeGzipForTests(false)

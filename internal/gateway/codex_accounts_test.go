@@ -613,6 +613,7 @@ func TestResetsIn(t *testing.T) {
 // guardian review (碳碳双键: 为何 codex 桌面选的 5.6sol，但是请求记录…显示
 // 的全是 gpt-6-luna).
 func TestCodexPoolForwardsCodexHeaders(t *testing.T) {
+	t.Setenv("MAGPIE_CODEX_ACCOUNT_UUID", "0") // check the original pass-through contract
 	codexSignedIn(t, "spare@example.com")
 	var heads []http.Header
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
