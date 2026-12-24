@@ -570,9 +570,9 @@ func (t *sshTunnel) serve(c net.Conn) {
 			if open.Reason == ssh.Prohibited {
 				code = 2
 			}
-		} else if strings.Contains(err.Error(), "in response to channel open") {
-			// the server hung up on the forward, as macOS 27's sshd
-			// does: it won't forward, like a refusal
+		} else if err == io.EOF || strings.Contains(err.Error(), "in response to channel open") {
+			// x/crypto now returns a bare EOF for a hangup on channel
+			// open. A login failure can wrap EOF and keeps its own reason.
 			code = 2
 		}
 		socksReply(c, code)
