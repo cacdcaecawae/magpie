@@ -39,7 +39,7 @@ base=$(git merge-base origin/main upstream/main)
 git diff --stat "$base" origin/main
 ```
 
-核对差异中有本文件、安装编号改写、进出站观察回调及测试。`go.mod` 和 `go.sum` 还包含网络、压缩、图像和更新签名验证等依赖的安全更新。上游已包含修复时保留上游的兼容新版本，避免降级。若出现其他功能、没有补丁或找不到共同祖先，先查明原因。浅克隆需要先补齐历史。选择新的分支名，以下命令只在新分支整理已有改动。
+核对差异中有本文件、安装编号改写、进出站观察回调及测试。`go.mod` 和 `go.sum` 还包含网络、压缩、图像和更新签名验证等依赖的安全更新。[SSH 代理](internal/netproxy/ssh.go)兼容新版 `x/crypto` 在打开转发通道时返回的 `io.EOF`，保留原来的错误提示。上游已包含修复时保留上游的兼容新版本，避免降级。若出现其他功能、没有补丁或找不到共同祖先，先查明原因。浅克隆需要先补齐历史。选择新的分支名，以下命令只在新分支整理已有改动。
 
 ```sh
 branch="sync/phase-$(git rev-parse --short upstream/main)"
@@ -53,6 +53,7 @@ git diff --check upstream/main HEAD
 go mod verify
 CGO_ENABLED=0 govulncheck -tags=nogui,grpcnotrace .
 go test -tags nogui ./internal/update -run '^TestAttestation'
+go test -tags nogui ./internal/netproxy ./internal/gui -run '^Test(Saved)?SSHProxy'
 go test -tags nogui -run 'TestGatewayCodexInstallationOptIn|TestCodex(AccountInstallation|InstallationHook|WebRunSearchesOnChatGPTAccount|VoiceJoinsTheCall|PoolForwardsCodexHeaders)' ./internal/provider ./internal/gateway ./internal/plugin
 ```
 
