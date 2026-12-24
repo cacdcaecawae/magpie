@@ -355,7 +355,7 @@ func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Resp
 		if codexMessageTooBig(req.URL.Host, len(send)) {
 			k.close()
 		} else {
-			res, err := t.turn(req, k, send, shape, true, after)
+			res, err := t.turn(req, k, send, shape, nil, after)
 			if !errors.Is(err, errCodexSocketAgain) {
 				return res, err
 			}
@@ -420,10 +420,12 @@ var (
 	errCodexSocketRelayError = errors.New("codex: a relay's error over HTTP")
 )
 
-// codexSocketMessage is req's turn as the body of the socket's
-// response.create message, and false for a body that isn't a streamed
-// turn.
-func codexSocketMessage(req *http.Request) ([]byte, bool) {
+// readTurn reads a separate copy of the transport body, including any
+// compression applied after the request was signed.
+func readTurn(req *http.Request, limit int64) ([]byte, bool) {
+	if req.GetBody == nil {
+		return nil, false
+	}
 	rc, err := req.GetBody()
 	if err != nil {
 		return nil, false
@@ -442,12 +444,23 @@ func codexSocketMessage(req *http.Request) ([]byte, bool) {
 		}
 		defer plain.Close()
 	}
-	body, err := io.ReadAll(io.LimitReader(plain, defaultBodyLimit+1))
-	if err != nil || len(body) > defaultBodyLimit {
+	body, err := io.ReadAll(io.LimitReader(plain, limit+1))
+	if err != nil || int64(len(body)) > limit {
 		return nil, false
 	}
 	body = bytes.TrimSpace(body)
 	if len(body) < 2 || body[0] != '{' || !gjson.ValidBytes(body) {
+		return nil, false
+	}
+	return body, true
+}
+
+// codexSocketMessage is req's turn as the body of the socket's
+// response.create message, and false for a body that isn't a streamed
+// turn.
+func codexSocketMessage(req *http.Request) ([]byte, bool) {
+	body, ok := readTurn(req, defaultBodyLimit)
+	if !ok {
 		return nil, false
 	}
 	if !topGet(body, "stream").Bool() || topGet(body, "type").Exists() {
@@ -598,9 +611,10 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 	timer := time.AfterFunc(codexSocketDial, cancel)
 	u := *req.URL
 	k := &codexKept{key: key, host: u.Host, copilot: copilot, relay: relay, wire: &codexWire{}}
+	handshake := codexSocketHeaders(req, copilot)
 	c, hs, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
 		HTTPClient:      &http.Client{Transport: codexWireTrip{t.next, k.wire}, CheckRedirect: provider.KeepsCredentials},
-		HTTPHeader:      codexSocketHeaders(req, copilot),
+		HTTPHeader:      handshake,
 		CompressionMode: websocket.CompressionNoContextTakeover,
 		OnPongReceived:  func(context.Context, []byte) { k.hear() },
 	})
@@ -662,7 +676,7 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 	k.c, k.cancel, k.header, k.opened = c, cancel, header, time.Now()
 	k.model = topGet(msg, "model").String()
 	k.start(ctx)
-	return t.turn(req, k, msg, shape, false, "")
+	return t.turn(req, k, msg, shape, handshake, "")
 }
 
 // turn sends msg on k and reads the frames ahead of the reply proper. On
@@ -670,7 +684,8 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 // is errCodexSocketAgain. after is the response a relay's delta was sent
 // after: its reply is handed on only once response.created names it
 // (provider.SocketRelay); one that doesn't is sent again whole.
-func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *codexTurnShape, reused bool, after string) (*http.Response, error) {
+func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *codexTurnShape, handshake http.Header, after string) (*http.Response, error) {
+	reused := handshake == nil
 	ended := func(err error) error {
 		if req.Context().Err() != nil {
 			return req.Context().Err()
@@ -695,6 +710,11 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 		k.probed()
 	}
 	wroteSocket(req.Context(), len(msg))
+	if c := installationObserverFor(req); c != nil {
+		sent := installationIDs("websocket", handshake, msg)
+		sent.Reused = reused
+		c.Wrote(sent)
+	}
 	if trace != nil && trace.WroteRequest != nil {
 		trace.WroteRequest(httptrace.WroteRequestInfo{})
 	}

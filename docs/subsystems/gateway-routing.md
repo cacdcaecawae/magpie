@@ -550,6 +550,11 @@ match the local sign-in, since another seat can share its workspace. If the
 workspace header is absent, the matching sign-in supplies it for the
 installation ID alone. Authorization, cookies and turn state stay unchanged.
 
+The optional [installation hook](gateway-request-hooks.md#codex-installation-notification-in-the-phase-fork)
+reports the UUIDs on the incoming turn and each completed upstream write.
+It reads the HTTP replay body or the actual WebSocket frame independently of
+the account used for rewriting. With the observer off no replay is read for it.
+
 [CodexAccountInstallation](../../internal/provider/codex_installation.go)
 uses the agent, user and workspace for a stable UUID. It edits nonblank
 installation strings in Codex headers and `client_metadata`. Turn metadata

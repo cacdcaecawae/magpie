@@ -81,6 +81,7 @@ func (g stallGuard) try(r *http.Request) (*http.Response, error) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return g.next.RoundTrip(r)
 	}
+	r = observeInstallationWrite(r)
 	ctx, cancel := context.WithCancelCause(r.Context())
 	// Go's transports send a request again on another connection (a kept
 	// one found closed) with a body from GetBody, which must be watched as

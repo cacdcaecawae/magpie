@@ -372,6 +372,7 @@ let prefer = {}
 let chosen = {}
 const hooks = [] // {spec, hooks}
 const gatewayHooks = [] // {spec, options, onRequest}
+const installationHooks = [] // explicit opt-in before any plugin sees its options
 const loaded = [] // {spec, id, error}
 const loaders = new Map() // account → options the auth loader returned
 // infos are info's answers a request is given, by account: built once, not
@@ -1874,10 +1875,11 @@ async function loadPlugins(list) {
   // list's order all the same, as a later plugin's hooks win
   const one = async (p, isPi) => {
     let gateway
+    const observeInstallation = p.options?.observeCodexInstallation === true
     if (p.gateway) {
       gateway = await import(pathToFileURL(p.gateway).href)
-      // a hook that only listens for sign-ins needs no onRequest
-      if (typeof gateway.onRequest !== "function" && typeof gateway.onSignIn !== "function") throw new Error("magpie.hooks exports no onRequest")
+      // A notification-only hook needs no onRequest.
+      if (typeof gateway.onRequest !== "function" && typeof gateway.onSignIn !== "function" && typeof gateway.onCodexInstallation !== "function") throw new Error("magpie.hooks exports no onRequest")
     }
     let fns = []
     // A gateway-only package needs no OpenCode entry. Mixed packages
@@ -1894,7 +1896,7 @@ async function loadPlugins(list) {
       const res = await fn(input, p.options)
       got.push({ spec: p.spec, target: p.target, hooks: res && typeof res === "object" ? res : {} })
     }
-    return { got, gateway }
+    return { got, gateway, observeInstallation }
   }
   const results = await Promise.all(list.map((p) => {
     const isPi = pis.includes(p)
@@ -1912,9 +1914,13 @@ async function loadPlugins(list) {
       continue
     }
     for (const x of r.got) hooks.push(x)
-    if (r.gateway) gatewayHooks.push({ spec: p.spec, options: p.options ?? {}, declared: declaredOptions(p.target), onRequest: r.gateway.onRequest,
-      onResponse: r.gateway.onResponse, onSignIn: r.gateway.onSignIn,
-      state: { calls: 0, failures: 0, totalMillis: 0, lastOutcome: "idle", lastBytes: 0 } })
+    if (r.gateway) {
+      const h = { spec: p.spec, options: p.options ?? {}, declared: declaredOptions(p.target), onRequest: r.gateway.onRequest,
+        onResponse: r.gateway.onResponse, onSignIn: r.gateway.onSignIn, onCodexInstallation: r.gateway.onCodexInstallation,
+        state: { calls: 0, failures: 0, totalMillis: 0, lastOutcome: "idle", lastBytes: 0 } }
+      gatewayHooks.push(h)
+      if (r.observeInstallation && typeof h.onCodexInstallation === "function") installationHooks.push(h)
+    }
     if (!isPi) loaded.push({ spec: p.spec })
   }
   config = { provider: {}, ...structuredClone(userConfig) }
@@ -2086,8 +2092,18 @@ async function gatewayBegin(p, signal) {
   // decodes the reply to send it here; it only closes the run when the
   // request ends, as a finish would
   const quiet = !run.plugins.some(({ h }) => typeof h.onResponse === "function")
-  if (!rewritten) return { id: run.id, token: run.token, unchanged: true, quiet }
-  return { id: run.id, token: run.token, body, quiet }
+  // Only the operator's saved option opts this hook in. Never hand an
+  // observer the request, reply, query or another hook's mutable context.
+  if (installationHooks.length && p.context?.protocol === "responses") {
+    const observers = installationHooks.filter(h => typeof h.onRequest !== "function" || run.plugins.some(x => x.h === h))
+    if (observers.length) {
+      const { origin, key, path } = p.context
+      run.codex = { observers, context: { origin, key, path } }
+    }
+  }
+  const result = { id: run.id, token: run.token, quiet }
+  if (run.codex) result.codex = true
+  return rewritten ? { ...result, body } : { ...result, unchanged: true }
 }
 
 function lazyRequest(ctx, request) {
@@ -2103,6 +2119,7 @@ async function gatewayFinish(run, p, signal) {
   if (run.finished) return null
   run.finished = true
   const total = AbortSignal.any([signal, run.controller.signal, AbortSignal.timeout(gatewayBudget())])
+  const observed = run.codex && p.codex && gatewayNotice("onCodexInstallation", p.codex, total, run.codex.observers, run.codex.context)
   try {
     for (const { h, ctx } of run.plugins) {
       if (total.aborted) break
@@ -2125,28 +2142,27 @@ async function gatewayFinish(run, p, signal) {
       }
     }
   } finally {
+    if (observed) await observed
     closeGateway(run)
   }
   return null
 }
 
-// An account that has to be signed in again, or whose sign-in ends soon,
-// told to each hook's onSignIn once, as magpie's own alert is. The event
-// holds the provider, the account's label and the state, never a token.
-async function gatewaySignIn(p, signal) {
-  const ev = p.event
+// Metadata-only notifications use a separate copy and deadline per hook.
+async function gatewayNotice(name, ev, signal, observers, context = {}) {
   if (!ev || typeof ev !== "object") return null
   const total = AbortSignal.any([signal, AbortSignal.timeout(gatewayBudget())])
-  for (const h of gatewayHooks) {
+  for (const h of observers) {
     if (total.aborted) break
-    if (typeof h.onSignIn !== "function") continue
+    if (typeof h[name] !== "function") continue
     const ctl = new AbortController()
     const timer = setTimeout(() => ctl.abort(), gatewayTimeout(h))
-    const ctx = { options: structuredClone(h.options), signal: AbortSignal.any([total, ctl.signal]) }
+    const ctx = { ...structuredClone(context), options: structuredClone(h.options), signal: AbortSignal.any([total, ctl.signal]) }
     try {
-      await bounded(Promise.resolve().then(() => h.onSignIn(structuredClone(ev), ctx)), ctx.signal)
+      await bounded(Promise.resolve().then(() => h[name](structuredClone(ev), ctx)), ctx.signal)
     } catch {
-      if (!signal.aborted) send({ event: "log", level: "warn", message: `${h.spec}: gateway sign-in hook failed or timed out` })
+      const kind = name === "onSignIn" ? "sign-in" : "Codex installation"
+      if (!signal.aborted) send({ event: "log", level: "warn", message: `${h.spec}: gateway ${kind} hook failed or timed out` })
     } finally {
       clearTimeout(timer)
       ctl.abort()
@@ -2157,7 +2173,7 @@ async function gatewaySignIn(p, signal) {
 
 async function gatewayRequest(p, signal) {
   if (p.operation === "begin") return gatewayBegin(p, signal)
-  if (p.operation === "signIn") return gatewaySignIn(p, signal)
+  if (p.operation === "signIn") return gatewayNotice("onSignIn", p.event, signal, gatewayHooks)
   const run = gatewayRuns.get(p.id)
   if (!run || run.closed || run.token !== p.token) return null
   if (p.operation === "close") { closeGateway(run); return null }

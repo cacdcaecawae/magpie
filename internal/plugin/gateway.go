@@ -252,9 +252,10 @@ var hasGateway atomic.Pointer[gatewaySeen]
 // before the response. Close releases its private state and cancels active I/O.
 type GatewayRun struct {
 	Body json.RawMessage
+	// Codex is present only for a Responses turn with an opted-in observer.
+	Codex *CodexInstallations
 	// Quiet: no hook of the run has an onResponse, so the reply is never
-	// sent to the host and the caller needn't keep it. Finish only closes
-	// the run.
+	// sent to the host and the caller needn't keep it.
 	Quiet bool
 
 	h        *host
@@ -288,6 +289,7 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 		Token     string          `json:"token"`
 		Unchanged bool            `json:"unchanged"`
 		Quiet     bool            `json:"quiet"`
+		Codex     bool            `json:"codex"`
 		Body      json.RawMessage `json:"body"`
 	}
 	params := newParams(len(body))
@@ -313,15 +315,18 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 		// run's identity only (#5699): the body is the caller's own bytes, as
 		// with no hook at all, and a request too big for one line of the
 		// host's no longer kills the host every plugin shares
-		return &GatewayRun{Body: body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token}
-	}
-	if len(out.Body) == 0 || out.Body[0] != '{' || !json.Valid(out.Body) {
+		out.Body = body
+	} else if len(out.Body) == 0 || out.Body[0] != '{' || !json.Valid(out.Body) {
 		return nil
 	}
 	// the run ends when its owner finishes or closes it, never when the
 	// client goes: Codex hangs up on response.completed, and the reply it
 	// got is still the exchange to observe
-	return &GatewayRun{Body: out.Body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token}
+	run := &GatewayRun{Body: out.Body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token}
+	if out.Codex && info.Protocol == "responses" {
+		run.Codex = &CodexInstallations{}
+	}
+	return run
 }
 
 // Finish schedules a bounded completion notification without waiting for it.
@@ -339,14 +344,19 @@ func (r *GatewayRun) Finish(ctx context.Context, reply json.RawMessage, success 
 	r.finished, r.closed = true, true
 	r.mu.Unlock()
 	wait := gatewayWait()
+	fields := map[string]any{"operation": "finish", "id": r.id, "token": r.token, "success": success}
+	if r.Codex != nil {
+		fields["codex"] = r.Codex.finish()
+	}
 	if r.Quiet {
-		// no hook reads the reply: the run is only closed, without the
-		// reply and request compacted into a line the host would parse
-		// for nothing
+		// An installation observer needs neither the request nor the reply.
+		if r.Codex == nil {
+			fields["operation"] = "close"
+		}
 		go func() {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 			defer cancel()
-			_ = r.h.call(ctx, "gatewayRequest", map[string]any{"operation": "close", "id": r.id, "token": r.token}, nil)
+			_ = r.h.call(ctx, "gatewayRequest", fields, nil)
 		}()
 		return
 	}
@@ -364,7 +374,7 @@ func (r *GatewayRun) Finish(ctx context.Context, reply json.RawMessage, success 
 	if len(request) != 0 && len(request[0]) != 0 {
 		b.raw("request", request[0])
 	}
-	params, err := b.with(map[string]any{"operation": "finish", "id": r.id, "token": r.token, "success": success})
+	params, err := b.with(fields)
 	if err != nil {
 		return
 	}
