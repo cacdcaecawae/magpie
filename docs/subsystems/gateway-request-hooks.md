@@ -145,6 +145,45 @@ reply). This is best-effort delivery, not a durable queue: shutdown, host
 retirement and capacity limits may discard notifications. Hooks must not blindly
 retry non-idempotent external writes.
 
+## Codex installation notification in the Phase fork
+
+An operator can enable `observeCodexInstallation: true` in a trusted hook's
+saved options. A package default cannot enable it. The hook may export
+`onCodexInstallation(event, ctx)` alone. For each Responses request reaching
+the hooks it receives one best-effort notification when the request ends.
+A hook whose `onRequest` failed or was rolled back gets none.
+
+- `event.inbound` describes the decoded agent turn before request hooks.
+  It includes installation fields on the incoming HTTP request or the
+  WebSocket handshake and the turn's own `client_metadata`.
+- `event.outbound` lists the first eight completed writes to the Codex
+  backend's Responses endpoint, including retries, in write completion
+  order. `event.more` counts later writes. An empty list means no such
+  write was observed. A write does not establish vendor receipt.
+- Each entry has `transport` (`http` or `websocket`) and `ids`, an array of
+  `{field, uuid}` pairs. The fields start with `header.` or
+  `client_metadata.`. They cover the direct installation ID and IDs in
+  `x-codex-turn-metadata`, including JSON strings. Repeated fields stay
+  separate. An empty array with no `incomplete` means no nonempty UUID.
+  `incomplete: true` flags invalid data, more than 16 values, an object
+  over 256 KiB, or an unreadable HTTP replay body (8 MiB decoded limit).
+- HTTP reads the final body through `GetBody` and requires a successful
+  `WroteRequest`. WebSocket reads the exact frame after `Write` succeeds.
+  A turn on a kept socket has `reused: true` and no new handshake headers.
+  A failed upgrade is never counted as a sent turn.
+
+The callback gets only `origin`, `path`, optional `key` (id and name),
+`options` and `signal` in `ctx`. Each observer gets a separate copy. The
+return value cannot change traffic. The hook API adds no UUIDs to logs,
+usage rows or archives. UUIDs identify installations. Enable the option
+only for trusted hooks and remove temporary observations after diagnosis.
+The gateway's ordinary request and response hooks retain their own contracts.
+
+See [the transport observer](../../internal/gateway/codex_installation_hook.go),
+[the bounded record](../../internal/plugin/codex_installation.go),
+[the HTTP and WebSocket tests](../../internal/gateway/codex_installation_hook_test.go)
+and [the opt-in test](../../internal/plugin/codex_installation_test.go).
+
 ## Sign-in notification
 
 `export async function onSignIn(event, ctx)` is optional, and a hooks file may
@@ -232,7 +271,7 @@ a line fails only its own call (#7306): a plugin's error text, an RPC result.
   `gatewayReply`, a stream made one reply.
 - `internal/gateway/signin_hooks.go`: sign-in events, and
   `internal/plugin/gateway.go`'s `GatewaySignIn` and host.js's
-  `gatewaySignIn` that deliver them.
+  `gatewayNotice` that deliver them.
 - `internal/plugin/gateway_test.go` and `internal/gateway/gateway_hook_test.go`:
   failures, cancellation, ownership and real HTTP streaming.
   `internal/plugin/gateway_budget_test.go`: a 12-second recall and response

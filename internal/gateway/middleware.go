@@ -50,7 +50,7 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, from provide
 	if stopped {
 		return
 	}
-	w, body, hooked := gatewayHooks(w, r, from, body)
+	w, r, body, hooked := gatewayHooks(w, r, from, body)
 	defer hooked()
 	agents := gwmw.AgentsWanted(middlewareWanted)
 	if len(agents) == 0 {
@@ -159,6 +159,9 @@ func accountSkipped(ctx context.Context, p provider.Provider, model string) (by 
 // is it the agent's turn, which a model set for requests masking would
 // change takes (maskRouteFor): it is masked as magpie's own asks are.
 func ownAsk(ctx context.Context) context.Context {
+	if ctx.Value(installationKey{}) != nil {
+		ctx = context.WithValue(ctx, installationKey{}, (*plugin.CodexInstallations)(nil))
+	}
 	return context.WithValue(context.WithValue(ctx, triedKey{}, mwRuns{}), agentTurnKey{}, false)
 }
 
@@ -171,9 +174,9 @@ func middlewareWanted() bool { return middleware.On() > 0 }
 // leave is the one served, and they see the reply the agent got once it is
 // whole. Its writer wraps the middleware's, so what they see is what the
 // agent was given. With no hook it is the request as it came.
-func gatewayHooks(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) (http.ResponseWriter, []byte, func()) {
+func gatewayHooks(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) (http.ResponseWriter, *http.Request, []byte, func()) {
 	if !plugin.HasGateway() {
-		return w, body, func() {}
+		return w, r, body, func() {}
 	}
 	info := plugin.GatewayContext{Origin: gatewayOrigin(r), Protocol: string(from), Model: modelOf(body), Stream: streamOf(body), Path: r.URL.Path, Agent: agentOf(r), Session: sessionOf(r.Header), Kind: hookKind(r, agentOf(r)), Caller: pluginCaller(r.Context()), Key: hookKey(r)}
 	if f := parsedOf(from, body, true, false); f.ok {
@@ -185,15 +188,18 @@ func gatewayHooks(w http.ResponseWriter, r *http.Request, from provider.Protocol
 	run := plugin.GatewayBegin(r.Context(), body, info)
 	waited()
 	if run == nil {
-		return w, body, func() {}
+		return w, r, body, func() {}
+	}
+	if run.Codex != nil {
+		r = observeInstallations(r, body, run.Codex)
 	}
 	if run.Quiet {
 		// no hook reads the reply: it is neither kept nor decoded, and the
 		// run is closed when the request ends
-		return w, run.Body, func() { run.Finish(r.Context(), nil, false) }
+		return w, r, run.Body, func() { run.Finish(r.Context(), nil, false) }
 	}
 	w, done := gatewayResponse(w, r, from, run.Body, run)
-	return w, run.Body, func() { done(); run.Close() }
+	return w, r, run.Body, func() { done(); run.Close() }
 }
 
 // gatewayQuery uses the same user-authored words as routing, excluding
